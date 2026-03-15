@@ -13,6 +13,7 @@ import codecs
 import pexpect
 import pyte
 import re
+import threading
 import time
 from typing import Optional, Dict, Any, Tuple
 from mcp.server.fastmcp import FastMCP
@@ -22,6 +23,25 @@ mcp = FastMCP("tui-test")
 
 # Compile ANSI escape regex once for performance
 ANSI_ESCAPE = re.compile(r'\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])')
+
+
+class ResponsiveScreen(pyte.Screen):
+    """A pyte Screen that responds to Device Status Report (DSR) queries.
+
+    When a child process sends ESC[6n (cursor position query), pyte parses it
+    and calls write_process_input with the response. The default implementation
+    is a noop; this subclass writes the response back to the child process via
+    the pexpect PTY so that TUI frameworks like crossterm don't hang waiting
+    for a cursor position response.
+    """
+
+    def __init__(self, columns: int, lines: int, process: "pexpect.spawn"):
+        super().__init__(columns, lines)
+        self._process = process
+
+    def write_process_input(self, data: str) -> None:
+        """Forward terminal responses (e.g. DSR) back to the child process."""
+        self._process.send(data)
 
 
 class ScreenSession:
@@ -50,33 +70,37 @@ class ScreenSession:
         )
 
         # Initialize pyte screen buffer if in buffer mode
+        self._lock = threading.Lock()
+        self._reader_stop = threading.Event()
         if mode == "buffer":
-            self.screen = pyte.Screen(width, height)
+            self.screen = ResponsiveScreen(width, height, self.process)
             self.stream = pyte.Stream(self.screen)
-            # Start background task to feed output to pyte
-            self._update_buffer()
+            # Start background reader thread to continuously feed PTY output to pyte
+            self._reader_thread = threading.Thread(target=self._background_reader, daemon=True)
+            self._reader_thread.start()
 
-    def _update_buffer(self):
-        """Update pyte screen buffer with latest process output."""
-        if self.mode != "buffer":
-            return
+    def _background_reader(self):
+        """Continuously read PTY output and feed it to pyte in a background thread.
 
-        try:
-            # Read available output without blocking
-            output = self.process.read_nonblocking(size=8192, timeout=0.1)
-            if output:
-                self.stream.feed(output)
-        except pexpect.TIMEOUT:
-            pass  # No new output, that's fine
-        except pexpect.EOF:
-            pass  # Process ended
+        This is essential for responding to terminal queries like DSR (cursor
+        position) that the child process sends during startup. Without continuous
+        reading, the query/response would never complete and the child would hang.
+        """
+        while not self._reader_stop.is_set():
+            try:
+                output = self.process.read_nonblocking(size=8192, timeout=0.1)
+                if output:
+                    with self._lock:
+                        self.stream.feed(output)
+            except pexpect.TIMEOUT:
+                pass  # No new output, keep polling
+            except pexpect.EOF:
+                break  # Process ended
 
     def send(self, keys: str):
         """Send keys to the process."""
         self.process.send(keys)
         time.sleep(0.1)
-        if self.mode == "buffer":
-            self._update_buffer()
 
     def get_stream_output(self, include_ansi: bool = False) -> str:
         """Get stream-based output (pexpect.before)."""
@@ -90,40 +114,43 @@ class ScreenSession:
         if self.mode != "buffer":
             return "Buffer mode not enabled for this session"
 
-        self._update_buffer()
-        return "\n".join(line.rstrip() for line in self.screen.display)
+        with self._lock:
+            return "\n".join(line.rstrip() for line in self.screen.display)
 
     def get_buffer_line(self, row: int) -> str:
         """Get a specific line from the screen buffer."""
         if self.mode != "buffer":
             return "Buffer mode not enabled for this session"
 
-        self._update_buffer()
-        if 0 <= row < self.screen.lines:
-            return "".join(char.data for char in self.screen.buffer[row].values())
-        return ""
+        with self._lock:
+            if 0 <= row < self.screen.lines:
+                return "".join(char.data for char in self.screen.buffer[row].values())
+            return ""
 
     def get_cursor_position(self) -> Tuple[int, int]:
         """Get current cursor position (row, col)."""
         if self.mode != "buffer":
             return (-1, -1)
 
-        self._update_buffer()
-        return (self.screen.cursor.y, self.screen.cursor.x)
+        with self._lock:
+            return (self.screen.cursor.y, self.screen.cursor.x)
 
     def get_char_at(self, row: int, col: int) -> str:
         """Get character at specific position."""
         if self.mode != "buffer":
             return ""
 
-        self._update_buffer()
-        if 0 <= row < self.screen.lines and 0 <= col < self.screen.columns:
-            char = self.screen.buffer[row].get(col)
-            return char.data if char else " "
-        return ""
+        with self._lock:
+            if 0 <= row < self.screen.lines and 0 <= col < self.screen.columns:
+                char = self.screen.buffer[row].get(col)
+                return char.data if char else " "
+            return ""
 
     def close(self):
         """Close the session."""
+        self._reader_stop.set()
+        if hasattr(self, '_reader_thread'):
+            self._reader_thread.join(timeout=2)
         self.process.close()
 
 
@@ -281,21 +308,29 @@ def expect_text(
             return f"✗ No active session found: {session_id}"
 
         session = sessions[session_id]
-        session.process.timeout = timeout
 
-        # Wait for the pattern
-        index = session.process.expect([pattern, pexpect.TIMEOUT, pexpect.EOF])
-
-        # Update buffer if in buffer mode
         if session.mode == "buffer":
-            session._update_buffer()
-
-        if index == 0:
-            return f"✓ Found expected text: '{pattern}'"
-        elif index == 1:
+            # In buffer mode, poll the screen buffer for the pattern
+            # since the background reader thread owns the PTY output
+            compiled = re.compile(pattern)
+            deadline = time.time() + timeout
+            while time.time() < deadline:
+                display = session.get_buffer_display()
+                if compiled.search(display):
+                    return f"✓ Found expected text: '{pattern}'"
+                time.sleep(0.2)
             return f"✗ Timeout waiting for: '{pattern}'"
         else:
-            return f"✗ EOF reached before finding: '{pattern}'"
+            # In stream mode, use pexpect's expect as before
+            session.process.timeout = timeout
+            index = session.process.expect([pattern, pexpect.TIMEOUT, pexpect.EOF])
+
+            if index == 0:
+                return f"✓ Found expected text: '{pattern}'"
+            elif index == 1:
+                return f"✗ Timeout waiting for: '{pattern}'"
+            else:
+                return f"✗ EOF reached before finding: '{pattern}'"
 
     except Exception as e:
         return f"✗ Failed to expect text: {str(e)}"
